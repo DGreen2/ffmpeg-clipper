@@ -68,6 +68,12 @@ DEFAULT_OUTPUT = r"%USERPROFILE%\OBS\FRC Match Recordings"
 args = None  # populated in main()
 
 
+def log(tag: str, msg: str, blank_after: bool = False) -> None:
+    """Console line: 'HH:MM:SS [tag] message'. blank_after adds an empty line to separate groups."""
+    # One print call so lines from concurrent clips don't interleave.
+    print(f"{datetime.now():%H:%M:%S} [{tag}] {msg}" + ("\n" if blank_after else ""), flush=True)
+
+
 def expand(p: str) -> Path:
     return Path(os.path.expandvars(p)).expanduser()
 
@@ -142,7 +148,7 @@ def safe_filename(name: str) -> str:
 
 
 def run_ffmpeg(cmd: list) -> None:
-    print("[clip] " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+    log("clip", " ".join(f'"{c}"' if " " in c else c for c in cmd))
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"ffmpeg exited {proc.returncode}")
@@ -190,15 +196,18 @@ def make_clip(pairs: list, name: str, mode: str) -> dict:
             s, e = parse_timecode(s_tc, args.fps), parse_timecode(e_tc, args.fps)
         if e <= s:
             raise ValueError("end must be after start")
-        if segs and s < segs[-1][1]:
-            raise ValueError("second segment must start after the first one ends")
-        segs.append((s, e))
+        if segs and s <= segs[-1][1]:
+            # Segments touch or overlap (scores posted right after the match):
+            # one continuous clip, no join needed.
+            segs[-1] = (segs[-1][0], max(e, segs[-1][1]))
+        else:
+            segs.append((s, e))
 
     # If the last end point hasn't been recorded yet, wait for it.
     ready_at = started + timedelta(seconds=segs[-1][1] + FLUSH_MARGIN)
     wait = (ready_at - datetime.now()).total_seconds()
     if wait > 0:
-        print(f"[clip] {name}: waiting {wait:.1f}s for OBS to record past {fmt_seconds(segs[-1][1])}")
+        log("clip", f"{name}: waiting {wait:.1f}s for OBS to record past {fmt_seconds(segs[-1][1])}")
         time.sleep(wait)
 
     out = args.output / f"{safe_filename(name)}.mp4"
@@ -221,7 +230,7 @@ def make_clip(pairs: list, name: str, mode: str) -> dict:
         if part.exists():
             part.unlink()
 
-    print(f"[clip] wrote {out}")
+    log("clip", f"wrote {out}", blank_after=True)
     return {"source": str(src), "output": str(out),
             "segments": [(fmt_seconds(s), fmt_seconds(e)) for s, e in segs]}
 
@@ -268,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 make_clip(pairs, name, mode)
             except Exception as e:
-                print(f"[clip] FAILED ({name}): {e}")
+                log("clip", f"FAILED ({name}): {e}", blank_after=True)
 
         threading.Thread(target=job, daemon=True).start()
         self._reply(202, {"status": "queued", "segments": pairs,
@@ -289,7 +298,7 @@ class Handler(BaseHTTPRequestHandler):
         self._handle(params)
 
     def log_message(self, fmt, *a):
-        print(f"[http] {self.address_string()} {fmt % a}")
+        log("http", f"{self.address_string()} {fmt % a}")
 
 
 def main():
@@ -313,9 +322,9 @@ def main():
         p.error("--output must not be the raw recordings folder")
     args.output.mkdir(parents=True, exist_ok=True)
 
-    print(f"Watching   {args.recordings}")
-    print(f"Clips ->   {args.output}")
-    print(f"Mode: {args.mode}   Listening on http://{args.host}:{args.port}/clip")
+    log("start", f"Watching   {args.recordings}")
+    log("start", f"Clips ->   {args.output}")
+    log("start", f"Mode: {args.mode}   Listening on http://{args.host}:{args.port}/clip", blank_after=True)
     ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
 
 
