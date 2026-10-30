@@ -1,0 +1,45 @@
+Setting up Companion (Generic HTTP module):
+
+GET: http://<host>:8765/clip?start=00:01:10&end=00:01:40&name=goal
+Or POST JSON: {"start":"00:01:10","end":"00:01:40","name":"goal"}
+
+How it works
+
+Timecode formats: HH:MM:SS, HH:MM:SS.mmm, SMPTE HH:MM:SS:FF (frames are converted using --fps), or plain seconds.
+Two modes:
+mode=recording (the default): timecodes are offsets from the start of the recording.
+mode=clock: timecodes are time of day. You can store Companion's $(internal:time_hms) in custom variables on "Mark In" / "Mark Out" buttons and send those. The script works out when the recording started from the file's creation time.
+Which file: it clips the newest video file in the recording folder, which is the one OBS is writing.
+End point not recorded yet: the script replies to Companion straight away (HTTP 202) and cuts in the background. If the end point is still in the future, it waits for OBS to get there, plus 3 seconds.
+Tracks: all tracks are kept (-map 0), so multi-track audio comes through.
+Output: clips go to <recordings>/clips/, named like goal_20261029-215857.mkv.
+
+Three things to know
+
+Record as MKV (or Fragmented MP4 in OBS 30+). A normal MP4 can't be read until OBS stops recording.
+Cuts land on keyframes, because stream copy can't cut anywhere else. A clip can start up to one keyframe interval early, so set OBS's keyframe interval to 1s for tighter cuts.
+Errors only show in the console. Companion gets an immediate error for bad timecodes. A failure later in ffmpeg is only printed in the script's console, because Companion has already had its reply. If you want that visible on a button, the next step would be to report it back to a Companion variable.
+
+===================
+
+
+requested_t = duration_s + SEEK_TAIL_BUFFER_S if tail_buffer else duration_s
+cmd = [
+"ffmpeg", "-y",
+"-i", recording_path,
+"-ss", str(seek_s),
+"-t", str(requested_t),
+"-map", "0:v:0", "-map", "0:a:0",
+"-c", "copy",
+"-avoid_negative_ts", "make_zero",
+"-movflags", "+faststart",
+str(output_path),
+]
+log.info("Running: %s", " ".join(cmd))
+result = await _to_thread(_run_subprocess, cmd, timeout=600)
+
+
+It's launched by _run_subprocess() at line 459, with the Popen at line 477:
+proc = subprocess.Popen(
+cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+)
