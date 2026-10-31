@@ -9,8 +9,9 @@ Based on Matt's companion_clipper.py, adapted for the FRC YouTube Uploader:
     (e.g. "Qualification 12.mp4") so the uploader can match them by name
   * clips are written to a temporary ".part" file and renamed when complete,
     so the uploader never sees a half-written video
-  * optional second segment (start2/end2) is joined to the first, to skip
-    the score-review delay between match end and "post scores"
+  * optional extra segments are joined to the match: a preview lead-in
+    (preview_start/preview_end) and a post-scores tail (start2/end2), which
+    skips the score-review delay between match end and "post scores"
   * default port is 8766 (the uploader dashboard already uses 8765)
 
 Default folders (override with --recordings / --output):
@@ -23,6 +24,8 @@ Companion (Generic HTTP module, GET action):
       http://<this-pc>:8766/clip?start=14:35:20&end=14:38:10&name=Qualification 12
     Two segments joined (match, then post-scores graphic):
       http://<this-pc>:8766/clip?start=14:35:20&end=14:38:10&start2=14:41:55&end2=14:42:10&name=Qualification 12
+    Three segments joined (match preview, match, post scores):
+      http://<this-pc>:8766/clip?preview_start=14:33:00&preview_end=14:33:05&start=14:35:20&end=14:38:10&start2=14:41:55&end2=14:42:10&name=Qualification 12
 
 Timecode formats for start/end:
     HH:MM:SS            01:02:03
@@ -184,7 +187,7 @@ def join(parts: list, dest: Path, workdir: Path) -> None:
 
 
 def make_clip(pairs: list, name: str, mode: str) -> dict:
-    """pairs: [(start_tc, end_tc), ...] - one or two segments, in order."""
+    """pairs: [(start_tc, end_tc), ...] - one to three segments, in order."""
     src = current_recording(args.recordings)
     started = recording_started_at(src)
 
@@ -196,6 +199,8 @@ def make_clip(pairs: list, name: str, mode: str) -> dict:
             s, e = parse_timecode(s_tc, args.fps), parse_timecode(e_tc, args.fps)
         if e <= s:
             raise ValueError("end must be after start")
+        if segs and s < segs[-1][0]:
+            raise ValueError("segments are out of order (they must be preview, match, post scores)")
         if segs and s <= segs[-1][1]:
             # Segments touch or overlap (scores posted right after the match):
             # one continuous clip, no join needed.
@@ -252,12 +257,18 @@ class Handler(BaseHTTPRequestHandler):
         start, end = params.get("start"), params.get("end")
         if not start or not end:
             return self._reply(400, {"error": "start and end are required"})
+        # Final video order: preview (optional), match, post scores (optional).
         pairs = [(start, end)]
         start2, end2 = params.get("start2"), params.get("end2")
         if start2 or end2:
             if not (start2 and end2):
                 return self._reply(400, {"error": "start2 and end2 must be given together"})
             pairs.append((start2, end2))
+        pre_start, pre_end = params.get("preview_start"), params.get("preview_end")
+        if pre_start or pre_end:
+            if not (pre_start and pre_end):
+                return self._reply(400, {"error": "preview_start and preview_end must be given together"})
+            pairs.insert(0, (pre_start, pre_end))
         name = params.get("name", "clip")
         mode = params.get("mode", args.mode)
         if mode not in ("recording", "clock"):
