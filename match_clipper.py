@@ -27,6 +27,18 @@ Companion (Generic HTTP module, GET action):
     Three segments joined (match preview, match, post scores):
       http://<this-pc>:8766/clip?preview_start=14:33:00&preview_end=14:33:05&start=14:35:20&end=14:38:10&start2=14:41:55&end2=14:42:10&name=Qualification 12
 
+Finished recordings (missed matches, ceremonies, ...):
+
+    Over HTTP - add file=<name of a recording in the recordings folder>.
+    Times default to offsets within that video (mode=recording):
+      http://<this-pc>:8766/clip?file=2026-10-29 23-14-30.mkv&start=01:12:30&end=01:15:15&name=Awards Ceremony
+    Or from a command prompt, with no server running (cuts one clip, then exits):
+      python match_clipper.py --file "2026-10-29 23-14-30.mkv" --start 01:12:30 --end 01:15:15 --name "Awards Ceremony"
+    All the optional segments work too (start2/end2, preview_start/preview_end;
+    --start2 --end2 --preview-start --preview-end on the command line).
+    mode=clock also works on a finished file when its name is the OBS default
+    ("YYYY-MM-DD HH-MM-SS"), even after the file was copied or moved.
+
 Timecode formats for start/end:
     HH:MM:SS            01:02:03
     HH:MM:SS.mmm        01:02:03.500
@@ -121,8 +133,32 @@ def current_recording(rec_dir: Path) -> Path:
     return max(files, key=lambda p: p.stat().st_mtime)
 
 
+def find_recording(name: str) -> Path:
+    """A named recording inside the recordings folder (never an arbitrary path)."""
+    if Path(name).name != name:
+        raise ValueError("file must be just a file name inside the recordings folder, not a path")
+    path = args.recordings / name
+    if not path.is_file() or path.suffix.lower() not in RECORDING_EXTS:
+        raise FileNotFoundError(f"no recording named {name!r} in {args.recordings}")
+    return path
+
+
+# OBS default file name: "2026-10-29 23-14-30.mkv" (start of recording)
+OBS_NAME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[ _](\d{2})-(\d{2})-(\d{2})")
+
+
 def recording_started_at(path: Path) -> datetime:
-    """Wall-clock time the recording began (file creation time)."""
+    """Wall-clock time the recording began.
+
+    Read from the OBS file name when it has one (still right after the file is
+    copied or moved); otherwise the file creation time.
+    """
+    m = OBS_NAME_RE.match(path.stem)
+    if m:
+        try:
+            return datetime(*map(int, m.groups()))
+        except ValueError:
+            pass
     st = path.stat()
     ts = getattr(st, "st_birthtime", None) or st.st_ctime
     return datetime.fromtimestamp(ts)
@@ -186,9 +222,34 @@ def join(parts: list, dest: Path, workdir: Path) -> None:
     ])
 
 
-def make_clip(pairs: list, name: str, mode: str) -> dict:
-    """pairs: [(start_tc, end_tc), ...] - one to three segments, in order."""
-    src = current_recording(args.recordings)
+def pairs_from_params(params: dict) -> list:
+    """[(start, end), ...] in final video order: preview (optional), match, post scores (optional)."""
+    start, end = params.get("start"), params.get("end")
+    if not start or not end:
+        raise ValueError("start and end are required")
+    pairs = [(start, end)]
+    start2, end2 = params.get("start2"), params.get("end2")
+    if start2 or end2:
+        if not (start2 and end2):
+            raise ValueError("start2 and end2 must be given together")
+        pairs.append((start2, end2))
+    pre_start, pre_end = params.get("preview_start"), params.get("preview_end")
+    if pre_start or pre_end:
+        if not (pre_start and pre_end):
+            raise ValueError("preview_start and preview_end must be given together")
+        pairs.insert(0, (pre_start, pre_end))
+    for s, e in pairs:  # catch typos before queueing
+        parse_timecode(s, args.fps)
+        parse_timecode(e, args.fps)
+    return pairs
+
+
+def make_clip(pairs: list, name: str, mode: str, file: str = None) -> dict:
+    """pairs: [(start_tc, end_tc), ...] - one to three segments, in order.
+
+    file: a finished recording to cut from; default is the newest (live) one.
+    """
+    src = find_recording(file) if file else current_recording(args.recordings)
     started = recording_started_at(src)
 
     segs = []
@@ -208,9 +269,10 @@ def make_clip(pairs: list, name: str, mode: str) -> dict:
         else:
             segs.append((s, e))
 
-    # If the last end point hasn't been recorded yet, wait for it.
+    # If the last end point hasn't been recorded yet, wait for it
+    # (live recording only; an explicitly named file is already finished).
     ready_at = started + timedelta(seconds=segs[-1][1] + FLUSH_MARGIN)
-    wait = (ready_at - datetime.now()).total_seconds()
+    wait = 0 if file else (ready_at - datetime.now()).total_seconds()
     if wait > 0:
         log("clip", f"{name}: waiting {wait:.1f}s for OBS to record past {fmt_seconds(segs[-1][1])}")
         time.sleep(wait)
@@ -254,45 +316,32 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self, params: dict):
         if urlparse(self.path).path != "/clip":
             return self._reply(404, {"error": "use /clip"})
-        start, end = params.get("start"), params.get("end")
-        if not start or not end:
-            return self._reply(400, {"error": "start and end are required"})
-        # Final video order: preview (optional), match, post scores (optional).
-        pairs = [(start, end)]
-        start2, end2 = params.get("start2"), params.get("end2")
-        if start2 or end2:
-            if not (start2 and end2):
-                return self._reply(400, {"error": "start2 and end2 must be given together"})
-            pairs.append((start2, end2))
-        pre_start, pre_end = params.get("preview_start"), params.get("preview_end")
-        if pre_start or pre_end:
-            if not (pre_start and pre_end):
-                return self._reply(400, {"error": "preview_start and preview_end must be given together"})
-            pairs.insert(0, (pre_start, pre_end))
-        name = params.get("name", "clip")
-        mode = params.get("mode", args.mode)
+        file = params.get("file")
+        # A named (finished) file defaults to offsets within the video; the live one to --mode.
+        mode = params.get("mode") or ("recording" if file else args.mode)
         if mode not in ("recording", "clock"):
             return self._reply(400, {"error": "mode must be recording or clock"})
+        name = params.get("name", "clip")
 
         # Validate now so Companion gets an immediate error for typos.
         try:
-            for s, e in pairs:
-                parse_timecode(s, args.fps)
-                parse_timecode(e, args.fps)
-        except ValueError as e:
+            pairs = pairs_from_params(params)
+            if file:
+                find_recording(file)
+        except (ValueError, FileNotFoundError) as e:
             return self._reply(400, {"error": str(e)})
 
         # Cut in the background: Companion's HTTP action times out quickly,
         # and we may have to wait for OBS to reach the end point.
         def job():
             try:
-                make_clip(pairs, name, mode)
+                make_clip(pairs, name, mode, file)
             except Exception as e:
                 log("clip", f"FAILED ({name}): {e}", blank_after=True)
 
         threading.Thread(target=job, daemon=True).start()
         self._reply(202, {"status": "queued", "segments": pairs,
-                          "name": name, "mode": mode})
+                          "name": name, "mode": mode, "file": file})
 
     def do_GET(self):
         qs = parse_qs(urlparse(self.path).query)
@@ -324,14 +373,39 @@ def main():
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--fps", type=float, default=30.0,
                    help="frame rate for HH:MM:SS:FF timecodes")
-    p.add_argument("--mode", choices=["recording", "clock"], default="clock",
-                   help="default timecode meaning if the request doesn't say (default: clock)")
+    p.add_argument("--mode", choices=["recording", "clock"], default=None,
+                   help="timecode meaning: server default is clock; with --file/file= it is recording")
     p.add_argument("--ffmpeg", default="ffmpeg")
+
+    one = p.add_argument_group("one-shot mode (cut one clip from a finished recording, then exit)")
+    one.add_argument("--file", help="recording file name inside --recordings")
+    one.add_argument("--start", help="start timecode (giving --start selects one-shot mode)")
+    one.add_argument("--end")
+    one.add_argument("--start2", help="optional post-scores segment")
+    one.add_argument("--end2")
+    one.add_argument("--preview-start", dest="preview_start", help="optional preview segment")
+    one.add_argument("--preview-end", dest="preview_end")
+    one.add_argument("--name", default="clip", help="clip name -> '<name>.mp4'")
     args = p.parse_args()
 
     if args.output.resolve() == args.recordings.resolve():
         p.error("--output must not be the raw recordings folder")
     args.output.mkdir(parents=True, exist_ok=True)
+
+    if args.start or args.file:
+        # One-shot: a finished file, offsets by default, no server.
+        if not args.file:
+            p.error("--file is required in one-shot mode")
+        mode = args.mode or "recording"
+        try:
+            pairs = pairs_from_params(vars(args))
+            make_clip(pairs, args.name, mode, args.file)
+        except (ValueError, FileNotFoundError, RuntimeError) as e:
+            log("clip", f"FAILED ({args.name}): {e}")
+            raise SystemExit(1)
+        return
+
+    args.mode = args.mode or "clock"
 
     log("start", f"Watching   {args.recordings}")
     log("start", f"Clips ->   {args.output}")
